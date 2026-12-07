@@ -1,0 +1,16 @@
+cli-orchestrator run 20261207-154625
+config=<checkout>/config.mock.yaml  logs=<checkout>/logs/run-20261207-154625-hqy689ny
+Orchestrator = claude_code  |  Worker = claude_code  |  max_iterations = 12  |  timeout = 120s
+TASK: Summarize a fictional error log
+[turn 1] ORCHESTRATOR (claude_code) -> delegate  (1.00s)  $0.0000 / 168 tok
+[turn 1] WORKER (claude_code) -> status=ok  (1.23s)  $0.0000 / 168 tok
+[turn 2] ORCHESTRATOR (claude_code) -> delegate  (0.11s)  $0.0000 / 168 tok
+[turn 2] WORKER (claude_code) -> status=ok  (0.05s)  $0.0000 / 168 tok
+[turn 3] ORCHESTRATOR (claude_code) -> finalize  (0.05s)  $0.0000 / 168 tok
+[turn 3] FINALIZED in 3 turn(s). Saved -> <checkout>/logs/run-20261207-154625-hqy689ny/final_answer.txt
+
+======================================================================
+FINAL ANSWER
+======================================================================
+[MOCK] Final synthesized answer after 2 delegations. The worker's structured analyses were sufficient to complete the task.
+======================================================================
