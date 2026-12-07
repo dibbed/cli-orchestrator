@@ -375,3 +375,9 @@ against `stdout + stderr` or a known rate-limit exit code.
   console log + sound.
 - **Codex won't run:** ensure `--skip-git-repo-check` is present (it is by
   default) and that you're logged in (`codex login`).
+
+## Process lifecycle and verification
+
+Each CLI call has a positive timeout and a combined capture ceiling (`loop.max_output_bytes`, default 16 MiB). The harness spools output to temporary files, stops on nonzero exits, and attempts bounded process-tree cleanup on Windows and process-group cleanup on POSIX. Detached descendants may escape these best-effort mechanisms; this is not an OS sandbox or a strict disk quota. Configure trusted executables and keep raw logs private.
+
+Run offline tests with `python -m pip install pytest` and `python -m pytest -q`. The mock configs disable notifications and never call real model providers.

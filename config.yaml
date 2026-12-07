@@ -69,6 +69,7 @@ worker:
 loop:
   max_iterations: 12 # hard safety cap on Orchestrator<->Worker turns
   timeout_seconds: 600 # per single CLI call (kills the child on overrun)
+  max_output_bytes: 16777216  # combined stdout/stderr capture ceiling
 
 run:
   task_file:

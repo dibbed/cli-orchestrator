@@ -31,6 +31,8 @@ import logging
 import os
 import re
 import subprocess
+import signal
+import tempfile
 import sys
 import time
 from dataclasses import dataclass, field
@@ -75,6 +77,10 @@ class HarnessStop(Exception):
 
 class ContractParseError(Exception):
     """Raised when an agent reply cannot be reduced to the required JSON contract."""
+
+
+class CliOutputLimitError(Exception):
+    """Raised when combined CLI output exceeds the configured capture ceiling."""
 
 
 class CliTimeoutError(Exception):
@@ -178,13 +184,22 @@ def load_config(path: Path) -> dict:
         raise FileNotFoundError(f"Config file not found: {path}")
     with path.open("r", encoding="utf-8") as fh:
         cfg = yaml.safe_load(fh) or {}
+    if not isinstance(cfg, dict):
+        raise ValueError("config must be a mapping")
     for role in ("orchestrator", "worker"):
-        if role not in cfg or "cli" not in cfg[role]:
+        if not isinstance(cfg.get(role), dict) or not isinstance(cfg[role].get("cli"), str) or not cfg[role]["cli"].strip():
             raise ValueError(f"config: '{role}.cli' is required.")
     cfg.setdefault("loop", {})
     cfg.setdefault("run", {})
     cfg.setdefault("adapters", {})
     cfg.setdefault("notifications", {})
+    for section in ("loop", "run", "adapters", "notifications"):
+        if not isinstance(cfg[section], dict):
+            raise ValueError(f"config: {section} must be a mapping")
+    for key, default in (("max_iterations", 12), ("timeout_seconds", 600), ("max_output_bytes", 16 * 1024 * 1024)):
+        value = cfg["loop"].get(key, default)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"config: loop.{key} must be a positive integer")
     return cfg
 
 
@@ -278,10 +293,12 @@ def validate_orchestrator(obj: dict) -> dict:
     action = obj.get("action")
     if action not in ("delegate", "finalize"):
         raise ContractParseError(f"Orchestrator: bad action {action!r}.")
-    if action == "delegate" and not (obj.get("worker_prompt") or "").strip():
+    if action == "delegate" and (not isinstance(obj.get("worker_prompt"), str) or not obj["worker_prompt"].strip()):
         raise ContractParseError("Orchestrator: delegate requires a non-empty worker_prompt.")
-    if action == "finalize" and not (obj.get("final_answer") or "").strip():
+    if action == "finalize" and (not isinstance(obj.get("final_answer"), str) or not obj["final_answer"].strip()):
         raise ContractParseError("Orchestrator: finalize requires a non-empty final_answer.")
+    if obj.get("worker_model") is not None and not isinstance(obj["worker_model"], str):
+        raise ContractParseError("Orchestrator: worker_model must be a string or null.")
     return obj
 
 
@@ -300,6 +317,38 @@ def validate_worker(obj: dict) -> dict:
 _PYTHON_ALIASES = {"python", "python3", "py"}
 
 
+def _stop_process_tree(proc: subprocess.Popen) -> None:
+    """Best-effort bounded cleanup of the launched process group/tree."""
+    if os.name == "nt":
+        if proc.poll() is None:
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=5, check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                logger.warning("Process-tree termination failed for PID %s", proc.pid)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            logger.warning("Process-group termination failed for PID %s", proc.pid)
+    if proc.poll() is None:
+        proc.kill()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        logger.error("Child did not exit after bounded termination: PID %s", proc.pid)
+
+
+def _read_capture(handle, limit: int) -> str:
+    handle.seek(0)
+    return handle.read(limit).decode("utf-8", errors="replace")
+
+
 def call_cli(
     adapter: CliAdapter,
     *,
@@ -312,6 +361,7 @@ def call_cli(
     attempt: int,
     timeout: int,
     run_dir: Path,
+    max_output_bytes: int = 16 * 1024 * 1024,
 ) -> CallResult:
     """Run one headless CLI call and capture its output.
 
@@ -343,40 +393,56 @@ def call_cli(
     printable = command[:2] + (["<prompt>"] if len(command) > 2 else [])
     logger.debug("exec %s (cwd=%s) prompt=%r", printable, cwd, _truncate(prompt, 200))
 
+    if timeout <= 0 or max_output_bytes <= 0:
+        raise ValueError("Timeout and capture ceiling must be positive")
     stdin = subprocess.DEVNULL if adapter.wants_devnull_stdin else None
     start = time.monotonic()
-    try:
-        proc = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            stdin=stdin,
-            cwd=str(cwd),
-            env=env,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-    except FileNotFoundError as exc:
-        raise CliNotFoundError(
-            f"Could not launch {command[0]!r} for adapter '{adapter.name}': {exc}"
-        ) from exc
-
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        stdout, stderr = proc.communicate()
-        _dump_raw(run_dir, stem, stdout, stderr)
-        raise CliTimeoutError(f"{adapter.name} call exceeded {timeout}s")
-    except KeyboardInterrupt:
-        proc.kill()
-        proc.communicate()
-        raise
-
-    latency = time.monotonic() - start
+    process_options = (
+        {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+        if os.name == "nt" else {"start_new_session": True}
+    )
+    # Files prevent inherited pipe handles from hanging communicate() and
+    # keep large CLI output out of the parent process's memory.
+    with tempfile.TemporaryFile(dir=run_dir) as out, tempfile.TemporaryFile(dir=run_dir) as err:
+        try:
+            proc = subprocess.Popen(
+                command, stdout=out, stderr=err, stdin=stdin,
+                cwd=str(cwd), env=env, **process_options,
+            )
+        except FileNotFoundError as exc:
+            raise CliNotFoundError(f"Could not launch {command[0]!r}: {exc}") from exc
+        failure = None
+        try:
+            while True:
+                size = os.fstat(out.fileno()).st_size + os.fstat(err.fileno()).st_size
+                if size > max_output_bytes:
+                    failure = CliOutputLimitError(f"{adapter.name} exceeded capture ceiling")
+                    break
+                if proc.poll() is not None:
+                    # Recheck after poll: the final output may have arrived
+                    # between the size sample and process exit.
+                    size = os.fstat(out.fileno()).st_size + os.fstat(err.fileno()).st_size
+                    if size > max_output_bytes:
+                        failure = CliOutputLimitError(f"{adapter.name} exceeded capture ceiling")
+                    break
+                if time.monotonic() - start >= timeout:
+                    failure = CliTimeoutError(f"{adapter.name} call exceeded {timeout}s")
+                    break
+                time.sleep(0.05)
+        except BaseException:
+            _stop_process_tree(proc)
+            raise
+        if failure is not None:
+            _stop_process_tree(proc)
+        # Limit the total materialized output even if a child writes faster
+        # than the polling interval. The ceiling is not a disk quota.
+        out_size = min(os.fstat(out.fileno()).st_size, max_output_bytes)
+        stdout = _read_capture(out, out_size)
+        stderr = _read_capture(err, max_output_bytes - out_size)
     _dump_raw(run_dir, stem, stdout, stderr)
-    return CallResult(proc.returncode, stdout or "", stderr or "", latency, command)
+    if failure is not None:
+        raise failure
+    return CallResult(proc.returncode, stdout, stderr, time.monotonic() - start, command)
 
 
 def _dump_raw(run_dir: Path, stem: str, stdout: str, stderr: str) -> None:
@@ -406,6 +472,7 @@ def run_agent_turn(
     timeout: int,
     run_dir: Path,
     validator,
+    max_output_bytes: int = 16 * 1024 * 1024,
 ) -> tuple[dict, str | None, CallResult]:
     """Run an agent, detect stop conditions, and parse its contract.
 
@@ -433,6 +500,7 @@ def run_agent_turn(
                 attempt=attempt,
                 timeout=timeout,
                 run_dir=run_dir,
+                max_output_bytes=max_output_bytes,
             )
         except CliNotFoundError as exc:
             raise HarnessStop(
@@ -441,6 +509,8 @@ def run_agent_turn(
                 f"{agent_label} ({adapter.name}) could not be launched: {exc}",
                 "CLI_NOT_FOUND",
             ) from exc
+        except CliOutputLimitError as exc:
+            raise HarnessStop(EXIT_ERROR, "cli-orchestrator: OUTPUT LIMIT", str(exc), "OUTPUT_LIMIT") from exc
         except CliTimeoutError as exc:
             raise HarnessStop(
                 EXIT_TIMEOUT,
@@ -468,6 +538,13 @@ def run_agent_turn(
                 f"{agent_label} ({adapter.name}) is not authenticated (turn {turn}). "
                 f"Snippet: {snippet}",
                 "AUTH_ERROR",
+            )
+
+        if result.exit_code != 0:
+            raise HarnessStop(
+                EXIT_ERROR, "cli-orchestrator: CLI ERROR",
+                f"{agent_label} ({adapter.name}) exited with code {result.exit_code}. See local logs.",
+                "CLI_ERROR",
             )
 
         # capture a resumable session id (best-effort; only when keeping session)
@@ -581,6 +658,7 @@ def run(cfg: dict, task: str, run_dir: Path) -> int:
     loop_cfg = cfg["loop"]
     max_iters = int(loop_cfg.get("max_iterations", 12))
     timeout = int(loop_cfg.get("timeout_seconds", 600))
+    max_output_bytes = int(loop_cfg.get("max_output_bytes", 16 * 1024 * 1024))
 
     orch_cwd = resolve_cwd(orch_cfg.get("cwd", "."))
     worker_cwd = resolve_cwd(worker_cfg.get("cwd", "./worker_dir"))
@@ -619,6 +697,7 @@ def run(cfg: dict, task: str, run_dir: Path) -> int:
             timeout=timeout,
             run_dir=run_dir,
             validator=validate_orchestrator,
+            max_output_bytes=max_output_bytes,
         )
         action = contract["action"]
         progress(
@@ -655,6 +734,7 @@ def run(cfg: dict, task: str, run_dir: Path) -> int:
             timeout=timeout,
             run_dir=run_dir,
             validator=validate_worker,
+            max_output_bytes=max_output_bytes,
         )
         status = w_contract.get("status")
         artifacts = w_contract.get("artifacts") or []
@@ -719,8 +799,9 @@ def main(argv: list[str]) -> int:
         pass
 
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    run_dir = BASE_DIR / "logs" / f"run-{timestamp}"
-    run_dir.mkdir(parents=True, exist_ok=True)
+    log_root = BASE_DIR / "logs"
+    log_root.mkdir(parents=True, exist_ok=True)
+    run_dir = Path(tempfile.mkdtemp(prefix=f"run-{timestamp}-", dir=log_root))
 
     use_color = not args.no_color and _enable_windows_ansi()
     setup_logging(run_dir, use_color)
@@ -740,7 +821,7 @@ def main(argv: list[str]) -> int:
         notify.notify_all(cfg.get("notifications", {}), stop.title, stop.message)
         return stop.exit_code
     except KeyboardInterrupt:
-        logger.warning("Interrupted by user (Ctrl+C). Child processes terminated.")
+        logger.warning("Interrupted by user (Ctrl+C). Child process cleanup requested.")
         return EXIT_INTERRUPT
     except Exception as exc:  # noqa: BLE001
         logger.exception("Unexpected error: %s", exc)

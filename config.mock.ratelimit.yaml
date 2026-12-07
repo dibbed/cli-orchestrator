@@ -46,7 +46,7 @@ adapters:
     auth_error_patterns: ["unauthenticated", "401"]
 
 notifications:
-  toast: true
-  sound: true
+  toast: false
+  sound: false
   telegram:
     enabled: false
