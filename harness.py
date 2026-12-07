@@ -8,8 +8,8 @@ Runs the Orchestrator <-> Worker loop:
 Responsibilities:
 * load config.yaml + .env, instantiate the two adapters by name,
 * alternate headless CLI calls, carrying session context across turns,
-* parse each agent's strict JSON contract (last fenced ```json block, with one
-  "JSON only" retry, then a graceful stop),
+* parse each agent's strict JSON contract (last fenced ```json block, with a
+  fail-closed stop on malformed output),
 * STOP THE WHOLE LOOP AND NOTIFY the instant either agent hits a rate/usage
   limit -- and likewise on per-call timeout, missing CLI, or auth failure,
 * log everything (structured file log + colored per-turn console line + each
@@ -20,6 +20,7 @@ Exit codes:
     1  unexpected error      5  auth error
     2  rate/usage limit      6  unparseable agent output
     3  per-call timeout      7  max_iterations reached
+    8  configured usage budget reached
     130 interrupted (Ctrl+C)
 """
 
@@ -42,6 +43,8 @@ from pathlib import Path
 import yaml
 
 import notify
+import run_state
+from filelock import FileLock, Timeout as FileLockTimeout
 from adapters import CliNotFoundError, create_adapter
 from adapters.base import CliAdapter
 
@@ -56,6 +59,7 @@ EXIT_CLI_NOT_FOUND = 4
 EXIT_AUTH = 5
 EXIT_PARSE = 6
 EXIT_MAX_ITERS = 7
+EXIT_BUDGET = 8
 EXIT_INTERRUPT = 130
 
 logger = logging.getLogger("orchestrator.harness")
@@ -200,6 +204,7 @@ def load_config(path: Path) -> dict:
         value = cfg["loop"].get(key, default)
         if type(value) is not int or value <= 0:
             raise ValueError(f"config: loop.{key} must be a positive integer")
+    run_state.validate_budgets(cfg['loop'])
     return cfg
 
 
@@ -456,7 +461,7 @@ def _truncate(text: str, limit: int) -> str:
 
 
 # =========================================================================== #
-# One agent turn (call + limit checks + parse, with a single JSON-only retry)
+# One agent turn (call + limit checks + parse, without replaying malformed agent output)
 # =========================================================================== #
 def run_agent_turn(
     adapter: CliAdapter,
@@ -480,14 +485,8 @@ def run_agent_turn(
     Raises :class:`HarnessStop` on any stop condition.
     """
     last_result: CallResult | None = None
-    for attempt in (1, 2):
+    for attempt in (1,):
         ask = prompt
-        if attempt == 2:
-            ask = (
-                prompt
-                + "\n\nREMINDER: Respond with ONLY the required JSON contract as a "
-                "single fenced ```json block. No prose after the block."
-            )
         try:
             result = call_cli(
                 adapter,
@@ -560,20 +559,15 @@ def run_agent_turn(
             contract = validator(extract_contract(text))
             return contract, new_sid, result
         except ContractParseError as exc:
-            if attempt == 1:
-                logger.warning(
-                    "%s produced unparseable output (%s); retrying with a JSON-only reminder.",
-                    agent_label,
-                    exc,
-                )
-                continue
-            logger.error("%s failed to produce valid JSON twice. Raw text follows:", agent_label)
+            # A malformed reply does not prove that the CLI had no side
+            # effects. Replaying a prompt can duplicate a completed action.
+            logger.error("%s produced invalid JSON; reconcile effects before retrying.", agent_label)
             logger.error("%s", _truncate(text, 800))
             raise HarnessStop(
                 EXIT_PARSE,
                 "cli-orchestrator: stopped (unparseable output)",
                 f"{agent_label} ({adapter.name}) did not return the JSON contract "
-                f"after a retry on turn {turn}. See logs.",
+                f"on turn {turn}. Reconcile effects before retrying; see logs.",
                 "PARSE_FAILURE",
             ) from exc
 
@@ -648,118 +642,95 @@ def read_task(args_task: str | None, cfg: dict) -> str:
 # =========================================================================== #
 # Main loop
 # =========================================================================== #
-def run(cfg: dict, task: str, run_dir: Path) -> int:
-    """Execute the Orchestrator<->Worker loop. Returns a process exit code."""
-    orch = build_adapter(cfg, "orchestrator")
-    worker = build_adapter(cfg, "worker")
+def run(cfg: dict, task: str, run_dir: Path, *, resume: bool = False) -> int:
+    """Run or explicitly resume only a previously acknowledged safe boundary."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        with FileLock(str(run_dir / ".run.lock"), timeout=0):
+            return _run_checkpointed(cfg, task, run_dir, resume=resume)
+    except FileLockTimeout as exc:
+        raise HarnessStop(EXIT_ERROR, "Run busy", "Another process owns this run.", "RUN_BUSY") from exc
 
-    orch_cfg = cfg["orchestrator"]
-    worker_cfg = cfg["worker"]
+
+def _run_checkpointed(cfg, task, run_dir, *, resume):
     loop_cfg = cfg["loop"]
+    run_state.validate_budgets(loop_cfg)
     max_iters = int(loop_cfg.get("max_iterations", 12))
     timeout = int(loop_cfg.get("timeout_seconds", 600))
     max_output_bytes = int(loop_cfg.get("max_output_bytes", 16 * 1024 * 1024))
-
-    orch_cwd = resolve_cwd(orch_cfg.get("cwd", "."))
-    worker_cwd = resolve_cwd(worker_cfg.get("cwd", "./worker_dir"))
-    orch_keep = bool(orch_cfg.get("keep_session", True))
-    worker_keep = bool(worker_cfg.get("keep_session", True))
-    orch_model = orch_cfg.get("model")
-    worker_default_model = worker_cfg.get("model")
-
     system_md = (BASE_DIR / "orchestrator.system.md").read_text(encoding="utf-8")
-
-    progress(
-        f"Orchestrator = {orch.name}  |  Worker = {worker.name}  |  "
-        f"max_iterations = {max_iters}  |  timeout = {timeout}s",
-        "bold",
-    )
-    progress(f"TASK: {_truncate(task, 200)}", "cyan")
-
-    history: list[dict] = []
-    orch_session: str | None = None
-    worker_session: str | None = None
-
-    for turn in range(1, max_iters + 1):
-        # ---- Orchestrator ------------------------------------------------ #
-        resuming = orch_keep and orch_session is not None
-        orch_input = build_orchestrator_input(system_md, task, history, resuming)
-        contract, orch_session, res = run_agent_turn(
-            orch,
-            agent_label="ORCHESTRATOR",
-            prompt=orch_input,
-            model=orch_model,
-            session_id=orch_session,
-            keep_session=orch_keep,
-            cwd=orch_cwd,
-            role="orchestrator",
-            turn=turn,
-            timeout=timeout,
-            run_dir=run_dir,
-            validator=validate_orchestrator,
-            max_output_bytes=max_output_bytes,
-        )
-        action = contract["action"]
-        progress(
-            f"[turn {turn}] ORCHESTRATOR ({orch.name}) -> {action}  "
-            f"({res.latency:.2f}s){_usage_str(orch, res)}",
-            "cyan",
-        )
-        logger.debug("orchestrator reasoning: %s", contract.get("reasoning", ""))
-
-        if action == "finalize":
-            final = str(contract.get("final_answer", "")).strip()
-            out_path = run_dir / "final_answer.txt"
-            out_path.write_text(final, encoding="utf-8")
-            progress(f"[turn {turn}] FINALIZED in {turn} turn(s). Saved -> {out_path}", "green")
-            print("\n" + "=" * 70 + "\nFINAL ANSWER\n" + "=" * 70)
-            print(final)
-            print("=" * 70)
+    identity = run_state.fingerprint(cfg, task, system_md)
+    path = run_dir / "checkpoint.json"
+    if resume:
+        state = run_state.load(path, identity)
+        if state["phase"].startswith("in_flight"):
+            raise HarnessStop(EXIT_ERROR, "Uncertain previous action",
+                "A CLI call was not acknowledged. Reconcile its effects manually; automatic replay is disabled.",
+                "UNCERTAIN_RESUME")
+        if state["phase"] == "finalized":
+            if not (run_dir / "final_answer.txt").is_file():
+                raise ValueError("Finalized checkpoint is missing final answer")
             return EXIT_OK
+    else:
+        if path.exists():
+            raise ValueError("Run directory already contains a checkpoint; use --resume-run explicitly")
+        state = run_state.initial(identity)
+        run_state.save(path,state)
 
-        # ---- Worker ------------------------------------------------------ #
-        worker_prompt = str(contract["worker_prompt"])
-        worker_model = contract.get("worker_model") or worker_default_model
-        w_resuming = worker_keep and worker_session is not None
-        w_contract, worker_session, w_res = run_agent_turn(
-            worker,
-            agent_label="WORKER",
-            prompt=worker_prompt,
-            model=worker_model,
-            session_id=worker_session if w_resuming else None,
-            keep_session=worker_keep,
-            cwd=worker_cwd,
-            role="worker",
-            turn=turn,
-            timeout=timeout,
-            run_dir=run_dir,
-            validator=validate_worker,
-            max_output_bytes=max_output_bytes,
-        )
-        status = w_contract.get("status")
-        artifacts = w_contract.get("artifacts") or []
-        history.append(
-            {
-                "status": status,
-                "result": w_contract.get("result", ""),
-                "message": w_contract.get("message", ""),
-                "artifacts": artifacts,
-            }
-        )
-        art_str = f"  artifacts={artifacts}" if artifacts else ""
-        progress(
-            f"[turn {turn}] WORKER ({worker.name}) -> status={status}  "
-            f"({w_res.latency:.2f}s){_usage_str(worker, w_res)}{art_str}",
-            "magenta",
-        )
+    orch, worker = build_adapter(cfg,"orchestrator"), build_adapter(cfg,"worker")
+    orch_cfg, worker_cfg = cfg["orchestrator"], cfg["worker"]
+    orch_cwd = resolve_cwd(orch_cfg.get("cwd","."))
+    worker_cwd = resolve_cwd(worker_cfg.get("cwd","./worker_dir"))
+    orch_keep = bool(orch_cfg.get("keep_session",True))
+    worker_keep = bool(worker_cfg.get("keep_session",True))
 
-    # Ran out of turns without a finalize.
-    raise HarnessStop(
-        EXIT_MAX_ITERS,
-        "cli-orchestrator: stopped (max iterations)",
-        f"Reached max_iterations ({max_iters}) without a finalize. See {run_dir}.",
-        "MAX_ITERATIONS",
-    )
+    def dispatch(adapter,role,**kwargs):
+        blocked=run_state.budget_block(loop_cfg,state["usage"])
+        if blocked:
+            raise HarnessStop(EXIT_BUDGET,"CLI budget reached",blocked,"BUDGET_LIMIT")
+        state["phase"]="in_flight_"+role
+        run_state.save(path,state)
+        contract,sid,result=run_agent_turn(adapter,role=role,timeout=timeout,run_dir=run_dir,
+                  max_output_bytes=max_output_bytes,**kwargs)
+        run_state.record_usage(state,adapter.usage_summary(result.stdout,result.stderr))
+        return contract,sid,result
+
+    progress(f"Orchestrator = {orch.name} | Worker = {worker.name} | max_iterations = {max_iters} | timeout = {timeout}s","bold")
+    while state["next_turn"]<=max_iters:
+        turn=state["next_turn"]
+        if state["phase"]=="ready_orchestrator":
+            orch_input=build_orchestrator_input(system_md,task,state["history"],orch_keep and state["orch_session"] is not None)
+            contract,sid,res=dispatch(orch,"orchestrator",agent_label="ORCHESTRATOR",prompt=orch_input,
+                model=orch_cfg.get("model"),session_id=state["orch_session"],keep_session=orch_keep,
+                cwd=orch_cwd,turn=turn,validator=validate_orchestrator)
+            state["orch_session"]=sid
+            action=contract["action"]
+            progress(f"[turn {turn}] ORCHESTRATOR ({orch.name}) -> {action} ({res.latency:.2f}s){_usage_str(orch,res)}","cyan")
+            if action=="finalize":
+                final=str(contract.get("final_answer","")).strip()
+                (run_dir/"final_answer.txt").write_text(final,encoding="utf-8")
+                state["phase"]="finalized"
+                run_state.save(path,state)
+                print("\n"+"="*70+"\nFINAL ANSWER\n"+"="*70+"\n"+final+"\n"+"="*70)
+                return EXIT_OK
+            state["pending"]=contract
+            state["phase"]="ready_worker"
+            run_state.save(path,state)
+        contract=state["pending"]
+        w_contract,sid,res=dispatch(worker,"worker",agent_label="WORKER",prompt=str(contract["worker_prompt"]),
+            model=contract.get("worker_model") or worker_cfg.get("model"),
+            session_id=state["worker_session"] if worker_keep else None,keep_session=worker_keep,
+            cwd=worker_cwd,turn=turn,validator=validate_worker)
+        state["worker_session"]=sid
+        status=w_contract.get("status")
+        state["history"].append({"status":status,"result":w_contract.get("result",""),
+             "message":w_contract.get("message",""),"artifacts":w_contract.get("artifacts") or []})
+        state["next_turn"]=turn+1
+        state["pending"]=None
+        state["phase"]="ready_orchestrator"
+        run_state.save(path,state)
+        progress(f"[turn {turn}] WORKER ({worker.name}) -> status={status} ({res.latency:.2f}s){_usage_str(worker,res)}","magenta")
+    raise HarnessStop(EXIT_MAX_ITERS,"Max iterations reached",f"Reached max_iterations ({max_iters}). See {run_dir}.","MAX_ITERATIONS")
 
 
 def _usage_str(adapter: CliAdapter, res: CallResult) -> str:
@@ -784,6 +755,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--config", default="config.yaml", help="path to config.yaml")
     parser.add_argument("--task", dest="task_opt", default=None, help="the task, as an option")
     parser.add_argument("--no-color", action="store_true", help="disable colored console output")
+    parser.add_argument("--resume-run", help="Explicit path to a run with a safe checkpoint; task/config must match")
     return parser.parse_args(argv)
 
 
@@ -801,7 +773,10 @@ def main(argv: list[str]) -> int:
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     log_root = BASE_DIR / "logs"
     log_root.mkdir(parents=True, exist_ok=True)
-    run_dir = Path(tempfile.mkdtemp(prefix=f"run-{timestamp}-", dir=log_root))
+    run_dir = Path(args.resume_run).resolve() if args.resume_run else Path(tempfile.mkdtemp(prefix=f"run-{timestamp}-", dir=log_root))
+    if args.resume_run and not (run_dir / "checkpoint.json").is_file():
+        print("Resume checkpoint not found",file=sys.stderr)
+        return EXIT_ERROR
 
     use_color = not args.no_color and _enable_windows_ansi()
     setup_logging(run_dir, use_color)
@@ -815,7 +790,7 @@ def main(argv: list[str]) -> int:
         cfg = load_config(config_path)
         task_arg = args.task_opt or (" ".join(args.task).strip() or None)
         task = read_task(task_arg, cfg)
-        return run(cfg, task, run_dir)
+        return run(cfg, task, run_dir, resume=bool(args.resume_run))
     except HarnessStop as stop:
         logger.error("%s | %s", stop.log_event, stop.message)
         notify.notify_all(cfg.get("notifications", {}), stop.title, stop.message)

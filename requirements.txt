@@ -11,3 +11,4 @@ plyer>=2.1,<3; sys_platform == 'win32'
 
 # Telegram notifications use only the Python standard library (urllib) -- no
 # extra dependency required.
+filelock>=3.13

@@ -29,12 +29,8 @@ import re
 from .base import CliAdapter
 
 _SESSION_LABEL_RE = re.compile(
-    r"(?:session|rollout|thread)[ _-]?id[\"']?\s*[:=]\s*[\"']?([0-9a-fA-F][0-9a-fA-F-]{7,})",
-    re.IGNORECASE,
-)
-_UUID_RE = re.compile(
-    r"\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b",
-    re.IGNORECASE,
+    r"(?im)^[ \t]*(?:session|rollout|thread)[ _-]?id[\"']?\s*[:=]\s*[\"']?"
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b"
 )
 
 
@@ -71,9 +67,7 @@ class CodexAdapter(CliAdapter):
         return cmd
 
     def parse_session_id(self, stdout: str, stderr: str) -> str | None:
-        blob = f"{stdout or ''}\n{stderr or ''}"
-        m = _SESSION_LABEL_RE.search(blob)
-        if m:
-            return m.group(1)
-        m = _UUID_RE.search(blob)
-        return m.group(1) if m else None
+        # Treat only the CLI metadata stream as session evidence, never
+        # an arbitrary UUID in an agent's answer or an artifact identifier.
+        matches = set(_SESSION_LABEL_RE.findall(stderr or ""))
+        return next(iter(matches)) if len(matches) == 1 else None

@@ -45,3 +45,11 @@ flowchart LR
 The harness is not an OS sandbox, strict disk quota or guarantee against detached descendants. Real CLI compatibility depends on the installed version, account permissions and provider behavior. The repository has no explicit open-source license; ask the owner before reuse or redistribution.
 
 [Report a problem](https://github.com/dibbed/cli-orchestrator/issues/new/choose).
+
+## Checkpoints and usage limits
+
+Optional YAML settings under `loop`: `max_calls` (positive integer), `max_reported_tokens` (positive integer), and `max_reported_cost_usd` (positive number). Calls stop before another dispatch if the configured limits are reached or required previous usage telemetry is missing. Only the call count is a hard pre-dispatch cap: usage and costs are provider-reported after calls, and one call can exceed a limit. They are not guaranteed billing limits.
+
+Each run saves an atomic checkpoint. Resume a safe boundary using `python harness.py --config config.yaml --task "same task" --resume-run logs/run-...`. Task, configuration and instructions must match the checkpoint, except usage limits may be adjusted explicitly. An interrupted or uncertain in-flight action is not automatically replayed. Reconcile its effects manually. Invalid JSON now stops instead of retrying the agent. The existing adapters can bypass permission checks; use only trusted, isolated workspaces and review flags before authenticated runs.
+
+See [local validation evidence](docs/VALIDATION_20261207.md).

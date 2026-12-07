@@ -367,8 +367,7 @@ against `stdout + stderr` or a known rate-limit exit code.
   an `executable` override under the role in `config.yaml`.
 - **`AUTH ERROR` (exit 5):** log in to the CLI (`claude`, `codex login`, `agy`,
   `gemini`) or set the relevant key in `.env`.
-- **Unparseable output (exit 6):** the agent didn't emit the JSON contract even
-  after the retry. Inspect `logs/run-*/turn*-*.stdout.txt`. Usually a model/model
+- **Unparseable output (exit 6):** the agent didn't emit a valid JSON contract; the harness stops without retrying an uncertain action. Inspect `logs/run-*/turn*-*.stdout.txt`. Usually a model/model
   -string issue or a CLI that streamed non-final output.
 - **No toast appears:** install `win11toast`/`plyer`, or the PowerShell
   `BurntToast` module (`Install-Module BurntToast`); otherwise you still get the
