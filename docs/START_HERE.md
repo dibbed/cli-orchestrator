@@ -31,3 +31,12 @@ Documentation-based comparison, reviewed 2026-12-07; no comparative latency, qua
 ## Feedback
 
 [Report installation friction or a reproducible issue](https://github.com/dibbed/cli-orchestrator/issues/new/choose). Include OS, version, minimal reproduction and expected versus actual behavior. Never include API keys, personal data or production backups.
+
+
+## Verified first step (2026-12-07)
+
+```sh
+python harness.py --config config.mock.yaml --task 'Review a fictional log' --no-color
+```
+
+Exited successfully in a fresh Python 3.12 environment. This verifies only CLI startup or the offline mock; it does not verify a real external service.
